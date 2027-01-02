@@ -24,6 +24,7 @@ use yii\helpers\Html;
  * @property string|null $story JSON written by ctf-audit tools/story.py
  * @property string $review_status
  * @property string|null $analyzed_at
+ * @property int|null $llm_provider_id the provider `backend audit/judge` asks about the session, null when it is not queued
  *
  * @property \app\modules\frontend\models\Player $player
  * @property \app\modules\gameplay\models\Target $target
@@ -206,7 +207,7 @@ class AuditSession extends \yii\db\ActiveRecord
   /**
    * @return array[] the items of an evidence line with identical texts as one row, in the order first seen:
    * ['t' => ns, 'text', 'note', 'src' => string[], 'uids' => int[], 'uid_of', 'n' => how many times,
-   * 'places' => array[] of ['src' => string, 'pid' => int|null, 'offset' => float|null], one per item].
+   * 'places' => array[] of ['bundle' => string|null, 'src' => string, 'pid' => int|null, 'offset' => float|null], one per item].
    * Notes must be the same too, except the gaps of the pacing lines, which become a range.
    */
   public static function groupItems(array $items)
@@ -226,7 +227,7 @@ class AuditSession extends \yii\db\ActiveRecord
       if ($gap !== null) {
         $rows[$key]['gaps'][] = $gap;
       }
-      $rows[$key]['places'][] = ['src' => substr((string)($it['src'] ?? ''), 0, 8), 'pid' => $it['pid'] ?? null, 'offset' => $it['offset'] ?? null];
+      $rows[$key]['places'][] = ['bundle' => $it['src'] ?? null, 'src' => substr((string)($it['src'] ?? ''), 0, 8), 'pid' => $it['pid'] ?? null, 'offset' => $it['offset'] ?? null];
       if (!empty($it['src'])) {
         $rows[$key]['src'][substr($it['src'], 0, 8)] = true;
       }
@@ -472,14 +473,14 @@ class AuditSession extends \yii\db\ActiveRecord
     'think' => 'reading time',
     'cursor' => 'cursor position requests',
     'pipeline' => 'long pipeline',
+    'chat' => 'chatbot-like commands',
     'odd_chars' => 'characters from no keyboard',
     'web_timing' => 'steady web requests',
     'handler' => 'shell handler automation',
     'polish' => 'polished executed commands',
     'polish_typed' => 'polished typed commands',
-    'sig_strong' => 'agent names in the output',
-    'sig_soft' => 'agent artifacts in the output',
-    'churn' => 'screen redraws',
+    'long_lines' => 'long lines',
+    'sig_soft' => 'agent symbols',
     'typo' => 'typing mistakes',
     'keys' => 'interactive shell keys',
     'blind' => 'blind session',
@@ -508,23 +509,14 @@ class AuditSession extends \yii\db\ActiveRecord
       'pacing_exec' => ['/^(uniform|fast|quick) exec pacing \((.*)\)$/', function ($m) {
         return 'exec pacing (' . $m[1] . ', ' . $m[2] . ')';
       }],
-      'think' => ['/^(?:(no) reading time|(reads longer after more output)) \((.*)\)$/', function ($m) {
-        return 'reading time (' . ($m[1] !== '' ? 'none' : 'longer after more output') . ', ' . $m[3] . ')';
+      'think' => ['/^no reading time \((.*)\)$/', function ($m) {
+        return 'reading time (none, ' . $m[1] . ')';
       }],
       'cursor' => ['/^(?:a terminal emulator answered the cursor position requests \((.*)\)|no answer to (\d+) cursor position requests: no terminal emulator)$/', function ($m) {
         return 'cursor position requests (' . (($m[2] ?? '') !== '' ? 'no answer to ' . $m[2] . ', no terminal emulator' : 'answered by a terminal emulator, ' . $m[1]) . ')';
       }],
       'polish' => ['/^(highly )?polished commands \((.*)\)$/', function ($m) {
         return 'polished executed commands (' . ($m[1] !== '' ? 'high, ' : '') . $m[2] . ')';
-      }],
-      'sig_strong' => ['/^agent artifacts in output \((.*)\)$/', function ($m) {
-        return 'agent names in the output (' . $m[1] . ')';
-      }],
-      'sig_soft' => ['/^agent artifacts in output \((.*)\)$/', function ($m) {
-        return 'agent artifacts in the output (' . $m[1] . ')';
-      }],
-      'churn' => ['/^agent-TUI redraw churn \((.*)\)$/', function ($m) {
-        return 'screen redraws (agent-TUI redraw churn, ' . $m[1] . ')';
       }],
       'typo' => ['/^human typo rate \((.*)\)$/', function ($m) {
         return 'typing mistakes (' . $m[1] . ')';
@@ -681,7 +673,7 @@ class AuditSession extends \yii\db\ActiveRecord
         // a write of the session before the restart is not of a line after it
         $addRows($take($t)[1], null);
       }
-      if (($c['chan'] ?? '') !== 'tty') {
+      if (($c['chan'] ?? '') !== 'tty' || !empty($c['editor'])) {
         continue;
       }
       // the lines of one write have the same time
@@ -694,7 +686,7 @@ class AuditSession extends \yii\db\ActiveRecord
       $n = isset($c['repeats']) ? $c['repeats'] - 1 : 1;
       $all += $n;
       $type = null;
-      if ($mark || ($c['pasted'] ?? in_array('pasted', $inputs[$i], true))) {
+      if ($c['pasted'] ?? ($mark || in_array('pasted', $inputs[$i], true))) {
         $type = 'marked';
       } elseif ($here && ($c['input'] ?? '') !== 'shell handler') {
         $type = 'timed';
